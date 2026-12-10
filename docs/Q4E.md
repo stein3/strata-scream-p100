@@ -95,6 +95,16 @@ empty stream. A sampled conversation in a slot also took no drafts. Through Stra
   can have committed a few tokens more than the server keeps; q4e then goes back to its last checkpoint and reads the
   thinking again (~1-2 s at a cut), as one conversation alone with drafts already did.
 
+### The power cap (10 Dec 2026)
+
+Decode is power-invariant on these cards and prefill is not, in a controlled A-B at 150 W and 250 W a card (same engine,
+back to back, temperature 0): chat decode 147 → 152 tok/s (+3.5 %), an agent's decode 143.6 → 144.4 (+0.6 %) — inside the
+run-to-run spread (140-200 at both caps); a 4K prompt read 2034 → 2287 tok/s (+12 %), a 16K one 2038 → 2143 (+5 %), first
+token 5-10 % faster at 250 W (the 250 W run went second, so part of that is the warm expert cache: the true power effect
+is ~5-8 %). A 3B-active MoE's decode is bound by the cards' HBM2 bandwidth (~732 GB/s), not by the cap. Practical: a
+reuse-heavy long conversation is decode-bound after its first read, so dropping 250 → 150 W barely changes steady state;
+it only slows each new conversation's one-time prefill by ~5-12 %. The cards ran 57-62 °C at 150 W.
+
 ## The MTP update of 7 Dec
 
 On 7 Dec 2026 Qwen updated Qwen4-35B-A3B's MTP (draft) layer and Unsloth uploaded the GGUFs again (revision `400b9113`). In
@@ -285,6 +295,30 @@ one NUMA node and `numactl` is installed (`SCREAM_NUMA=0`: as before). Install i
 
 Tests that run on the cards: `Q4E_MULTI=n` with `--prompts` decodes n prompts together and writes their tokens, to compare
 with the same prompts alone; `Q4E_MBENCH=5;3,2;2,2,2,2` times windows of those layouts (rows a conversation).
+
+## Parked conversations
+
+A conversation the engine is not reading now goes to host memory instead of being read again. Before a prompt read writes
+over a slot's conversation, the slot's state is copied to a pool of page-locked RAM — a card's worth
+(`Q4E_PARK_MIB`, default 4000 a card, made at the first park: page-locking each one's own took ~125 ms of its ~130) — and
+a prompt that starts with all of a parked conversation's tokens brings it back instead of reading it. Conversations
+shorter than `Q4E_PARK_MIN` (256) are not parked; prompts of up to `Q4E_PARK_PROMPT_MAX` positions (32768) are parked as
+read, at their checkpoint, so the same prompt sent again reads only its last token. The pool is first fit, and when it is
+full the oldest conversation goes to make room — oldest first, whatever its size. What a conversation costs parked is
+about 1.8 GB a card per 120k positions, so the default holds roughly two interleaved conversations' worth.
+
+Two things we measured that the knobs do not say:
+
+- **Page-locked, so the budget has a wall below free RAM.** The pool is allocated once and never given back, so raising
+  `Q4E_PARK_MIB` trades against every other pinned allocation, not against the page cache. At 24000-30000 a card
+  (~48-60 GB pinned on a 125 GB host, with the K/V tier and the token tables beside it) fresh reads over ~90k positions
+  then failed outright: `out of memory at cudaMalloc` for the checkpoint a read's last chunk allocates on the cards. Two
+  interleaved conversations of ~140k positions each fit in 8000-12000 a card; one conversation's worth fits in the
+  default 4000.
+- **Oldest-first takes the largest first.** A 288k-token conversation, the oldest and the largest in a full pool (63
+  entries, 10.5 GB a card), was the first to go — and the next turn read it from scratch, 183 s, although the host had
+  tens of GB free. The pool's size is the whole lever today: a conversation that must not be thrown out has to stay
+  within reach of one of the cards' slots.
 
 ## Pictures
 
